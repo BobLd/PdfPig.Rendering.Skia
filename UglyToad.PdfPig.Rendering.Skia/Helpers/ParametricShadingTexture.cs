@@ -19,15 +19,15 @@ using SkiaSharp;
 namespace UglyToad.PdfPig.Rendering.Skia.Helpers
 {
     /// <summary>
-    /// Builds and samples a 1-D parametric colour lookup table for function-based mesh shadings
-    /// (Type 6 Coons / Type 7 Tensor patches with a Function present).
+    /// Builds the 1-D parametric colour lookup table of a function-based mesh shading
+    /// (Types 4–7 with a Function present).
     /// <para>
     /// When a Function is present the per-vertex stream carries a single parametric value
     /// <c>t</c>; the final colour is <c>ColorSpace.GetSKColor(Function.Eval(t))</c>, a mapping
-    /// that depends only on <c>t</c> and is therefore identical for every patch and every texel
-    /// of a given shading. This type pre-evaluates that mapping once into a LUT so the per-texel
-    /// patch-texture fill becomes a bilinear blend plus a table lookup instead of a Function
-    /// evaluation and colour-space conversion per texel.
+    /// that depends only on <c>t</c> and is therefore identical for every vertex and every pixel
+    /// of a given shading. This type pre-evaluates that mapping once into a LUT, which the
+    /// renderer draws as a 1-pixel-high image sampled per pixel through the vertices' texture
+    /// coordinates, instead of evaluating the Function and converting the colour per pixel.
     /// </para>
     /// </summary>
     public static class ParametricShadingTexture
@@ -41,28 +41,6 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
         public static uint PackRgba(SKColor c)
         {
             return (uint)(c.Red | (c.Green << 8) | (c.Blue << 16) | (c.Alpha << 24));
-        }
-
-        /// <summary>
-        /// Maps a parametric value <paramref name="t"/> within <c>[<paramref name="lo"/>, <paramref name="hi"/>]</c>
-        /// to the nearest LUT index in <c>[0, <paramref name="n"/> - 1]</c>.
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int IndexOf(double t, double lo, double hi, int n)
-        {
-            if (n <= 1 || hi <= lo)
-            {
-                return 0;
-            }
-
-            double f = (t - lo) / (hi - lo);
-            int idx = (int)Math.Round(f * (n - 1));
-            if (idx < 0)
-            {
-                return 0;
-            }
-
-            return idx >= n ? n - 1 : idx;
         }
 
         /// <summary>
@@ -92,48 +70,6 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
             for (int k = 0; k < n; k++)
             {
                 lut[k] = PackRgba(eval(lo + k * step));
-            }
-        }
-
-        /// <summary>
-        /// Fills a <paramref name="texSize"/>² <see cref="SKColorType.Rgba8888"/> pixel buffer by
-        /// bilinearly interpolating the four corner parametric values across the (u, v) unit square
-        /// and looking the result up in <paramref name="lut"/>. Corner index convention matches the
-        /// patch tessellators: [0] = (0,0), [1] = (1,0), [2] = (1,1), [3] = (0,1).
-        /// </summary>
-        public static void Fill(Span<byte> pixels, int texSize,
-            double cc0, double cc1, double cc2, double cc3,
-            ReadOnlySpan<uint> lut, double lo, double hi)
-        {
-            int n = lut.Length;
-            double invDen = 1.0 / (texSize - 1);
-            int rowStride = texSize * 4;
-
-            for (int j = 0; j < texSize; j++)
-            {
-                double v = j * invDen;
-                double oneMinusV = 1.0 - v;
-                int rowOffset = j * rowStride;
-
-                // Bilinear blend of a scalar collapses to an affine ramp along the row:
-                //   t(u) = (1-u)·L + u·R  with L,R fixed per row.
-                double left = oneMinusV * cc0 + v * cc3;
-                double right = oneMinusV * cc1 + v * cc2;
-
-                for (int i = 0; i < texSize; i++)
-                {
-                    double u = i * invDen;
-                    double t = (1.0 - u) * left + u * right;
-
-                    int idx = IndexOf(t, lo, hi, n);
-                    uint packed = lut[idx];
-
-                    int p = rowOffset + i * 4;
-                    pixels[p] = (byte)packed;
-                    pixels[p + 1] = (byte)(packed >> 8);
-                    pixels[p + 2] = (byte)(packed >> 16);
-                    pixels[p + 3] = (byte)(packed >> 24);
-                }
             }
         }
     }

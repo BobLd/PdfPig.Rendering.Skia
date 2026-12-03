@@ -16,6 +16,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using SkiaSharp;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Core;
@@ -39,9 +40,10 @@ internal partial class SkiaStreamProcessor
     /// <summary>
     /// Number of subdivisions per axis used when sampling the patch surface geometry
     /// for Coons / Tensor patches. Geometric accuracy only — colour accuracy comes
-    /// either from per-vertex Gouraud (no-function path) or from texture sampling
-    /// (function path). 32 keeps the linear-per-cell approximation of cubic surfaces
-    /// well under one pixel for typical render scales while keeping triangle counts low.
+    /// either from per-vertex Gouraud (no-function path) or from the parametric LUT
+    /// (function path, see <see cref="ParametricLut"/>). 32 keeps the linear-per-cell
+    /// approximation of cubic surfaces well under one pixel for typical render scales
+    /// while keeping triangle counts low.
     /// </summary>
     private const int PatchSubdivisions = 32;
 
@@ -55,21 +57,12 @@ internal partial class SkiaStreamProcessor
     private const float PatchCellSize = 4f;
 
     /// <summary>
-    /// Resolution of the per-patch colour texture used for function-based shadings.
-    /// 512² with nearest-neighbour sampling means each texel maps to ~1 output pixel at
-    /// typical chart scales — step-function transitions stay pixel-sharp while smooth
-    /// gradients show no visible texel blockiness.
+    /// Number of entries in the parametric colour LUT of a function-based mesh shading (Types 4–7
+    /// with a Function), i.e. the width of its 1-pixel-high LUT image. 1 024 levels across the
+    /// Decode range keep smooth functions finer than 8-bit colour steps and place a step-function
+    /// edge to within 0.1 % of that range. See <see cref="ParametricLut"/>.
     /// </summary>
-    private const int PatchTextureSize = 512;
-
-    /// <summary>
-    /// Number of entries in the parametric colour LUT used by function-based Coons/Tensor
-    /// patches. Two per texture texel so a patch whose parametric range spans the full domain
-    /// across the whole texture still quantises each texel's colour to strictly sub-texel
-    /// precision — preserving the pixel-sharp step-function transitions the texture path exists
-    /// to capture. See <see cref="Helpers.ParametricShadingTexture"/>.
-    /// </summary>
-    private const int PatchTextureLutSize = 2 * PatchTextureSize;
+    private const int ParametricLutSize = 1024;
 
     // Advisory cull hint for recording a mesh picture. The recorded geometry lives in pattern
     // space (arbitrary range), so a tight rect could clip it — keep it effectively unbounded.
@@ -454,8 +447,8 @@ internal partial class SkiaStreamProcessor
     /// successive patches without aliasing the previous patch's components.
     /// Each colour is stored as the per-vertex stream components (n components if no
     /// Function, 1 parametric value otherwise) decoded via the Decode array. Function
-    /// evaluation is deferred until the patch is tessellated so that the per-pixel
-    /// function eval can capture non-linear / stitched / step functions correctly.
+    /// evaluation is deferred to the parametric LUT, which applies it per pixel so that
+    /// non-linear / stitched / step functions come out correctly.
     /// </summary>
     private static bool ReadPatchColorsInto(ref GouraudBitReader bitReader, int bitsPerComponent, double maxColorRaw,
         ReadOnlySpan<double> decode, int numStreamColorComponents,
@@ -521,8 +514,8 @@ internal partial class SkiaStreamProcessor
     /// parameter (most visibly: stitched Type-3 functions and Type-2 N=0 step functions).
     /// Per-vertex Gouraud interpolation can't represent these correctly inside a cell — a
     /// cell straddling a step boundary smears the two output colours together — so the
-    /// Function path draws each patch with a pre-evaluated colour texture and
-    /// texture-coordinate mapping, getting per-pixel function output.
+    /// Function path gives each grid vertex the LUT coordinate of its parameter instead of
+    /// a colour, getting per-pixel function output. See <see cref="ParametricLut"/>.
     /// </para>
     /// </summary>
     private void DrawPatchMeshUnclipped(Shading shading, in SKMatrix patternTransformMatrix,
@@ -538,14 +531,25 @@ internal partial class SkiaStreamProcessor
         double yMin = decode[2], yMax = decode[3];
 
         bool hasFunction = shading.Functions is { Length: > 0 };
+        if (hasFunction && numStreamColorComponents == 0)
+        {
+            // Malformed: no parametric value to feed the Function, so nothing to paint.
+            return;
+        }
 
-        // Per-shading scratch for the no-function (vertex-colour Gouraud) path. Each patch
-        // is submitted via its own indexed DrawVertices call with exact-size vertex arrays,
-        // so memory stays bounded regardless of mesh size.
+        // Function path: one shading-global LUT serves every patch. A Function stream with more
+        // than one value per corner is malformed and takes the Gouraud path below instead.
+        ParametricLut? lut = hasFunction && numStreamColorComponents == 1
+            ? new ParametricLut(shading, currentState, decode[4], decode[5])
+            : null;
+
+        // Per-shading scratch for the vertex-colour Gouraud path. Each patch is submitted via
+        // its own indexed DrawVertices call with exact-size vertex arrays, so memory stays
+        // bounded regardless of mesh size.
         double[]? interpBuffer = null;
         SKPaint? gouraudPaint = null;
 
-        if (!hasFunction)
+        if (lut is null)
         {
             interpBuffer = new double[numStreamColorComponents];
             gouraudPaint = new SKPaint
@@ -554,18 +558,6 @@ internal partial class SkiaStreamProcessor
                 BlendMode = currentState.BlendMode.ToSKBlendMode(),
                 Color = SKColors.White,
             };
-        }
-
-        // Function path: the per-vertex stream carries a single parametric value, so the colour is
-        // a 1-D function of it. Pre-evaluate that mapping once into a shading-global LUT and reuse
-        // it for every patch texture instead of calling the Function per texel. See BuildPatchTexture.
-        uint[]? patchLut = null;
-        double domainLo = 0d, domainHi = 0d;
-        if (hasFunction && numStreamColorComponents == 1)
-        {
-            domainLo = decode[4];
-            domainHi = decode[5];
-            patchLut = BuildParametricColorLut(shading, currentState, domainLo, domainHi);
         }
 
         int pointsPerPatch = isTensor ? 16 : 12;
@@ -670,15 +662,15 @@ internal partial class SkiaStreamProcessor
 
                 bitReader.AlignToByte();
 
-                if (hasFunction)
+                if (lut is not null)
                 {
                     if (isTensor)
                     {
-                        DrawTensorPatchTextured(shading, currentState, points, cornerColors, patchLut, domainLo, domainHi);
+                        DrawTensorPatchParametric(points, cornerColors, lut);
                     }
                     else
                     {
-                        DrawCoonsPatchTextured(shading, currentState, points, cornerColors, patchLut, domainLo, domainHi);
+                        DrawCoonsPatchParametric(points, cornerColors, lut);
                     }
                 }
                 else if (isTensor)
@@ -702,6 +694,7 @@ internal partial class SkiaStreamProcessor
         finally
         {
             gouraudPaint?.Dispose();
+            lut?.Dispose();
         }
     }
 
@@ -718,14 +711,12 @@ internal partial class SkiaStreamProcessor
             SKBlendMode.Modulate, GetGridTriangleIndices(n), paint);
     }
 
-    // Index buffers for the (n+1)² grid triangulation and the matching texture-coordinate
-    // grids depend only on the subdivision count — never on the patch geometry — so they are
-    // built once per n and shared process-wide. The unsynchronised publish is a benign race:
-    // the content is deterministic and never mutated after creation, and .NET reference
-    // stores have release semantics, so a racing reader either sees null (and rebuilds the
-    // identical array) or a fully initialised one.
+    // Index buffers for the (n+1)² grid triangulation depend only on the subdivision count —
+    // never on the patch geometry — so they are built once per n and shared process-wide. The
+    // unsynchronised publish is a benign race: the content is deterministic and never mutated
+    // after creation, and .NET reference stores have release semantics, so a racing reader
+    // either sees null (and rebuilds the identical array) or a fully initialised one.
     private static readonly ushort[]?[] GridTriangleIndexCache = new ushort[PatchSubdivisions + 1][];
-    private static readonly SKPoint[]?[] PatchTexCoordCache = new SKPoint[PatchSubdivisions + 1][];
 
     /// <summary>
     /// Returns the index buffer triangulating an (n+1)×(n+1) vertex grid (row-major, index
@@ -760,37 +751,6 @@ internal partial class SkiaStreamProcessor
 
         GridTriangleIndexCache[n] = indices;
         return indices;
-    }
-
-    /// <summary>
-    /// Returns the (n+1)² texture-coordinate grid mapping (u,v) ∈ [0,1]² onto the
-    /// [0, <see cref="PatchTextureSize"/>−1]² texel space used by the textured patch path.
-    /// Identical for every patch at a given subdivision count, hence cached.
-    /// </summary>
-    private static SKPoint[] GetPatchTexCoords(int n)
-    {
-        SKPoint[]? texCoords = PatchTexCoordCache[n];
-        if (texCoords is not null)
-        {
-            return texCoords;
-        }
-
-        int axisLen = n + 1;
-        texCoords = new SKPoint[axisLen * axisLen];
-        float invN = 1f / n;
-        const float texScale = PatchTextureSize - 1;
-        for (int j = 0; j < axisLen; j++)
-        {
-            float v = j * invN * texScale;
-            int rowOffset = j * axisLen;
-            for (int i = 0; i < axisLen; i++)
-            {
-                texCoords[rowOffset + i] = new SKPoint(i * invN * texScale, v);
-            }
-        }
-
-        PatchTexCoordCache[n] = texCoords;
-        return texCoords;
     }
 
     /// <summary>
@@ -834,7 +794,7 @@ internal partial class SkiaStreamProcessor
     /// <summary>
     /// Builds the shading-global parametric colour LUT for a function-based mesh shading.
     /// The Function + colour-space conversion depend only on the single parametric value, so
-    /// the mapping is identical for every patch and texel — evaluate it once over the domain
+    /// the mapping is identical for every vertex and pixel — evaluate it once over the domain
     /// <c>[<paramref name="domainLo"/>, <paramref name="domainHi"/>]</c> and reuse it.
     /// </summary>
     private static uint[] BuildParametricColorLut(Shading shading, CurrentGraphicsState currentState,
@@ -844,7 +804,7 @@ internal partial class SkiaStreamProcessor
         double alpha = currentState.AlphaConstantNonStroking;
         RenderingIntent intent = currentState.RenderingIntent;
 
-        // Heap scratch captured by the evaluator; only touched PatchTextureLutSize times total.
+        // Heap scratch captured by the evaluator; only touched ParametricLutSize times total.
         double[] evalIn = new double[1];
         double[] evalOut = new double[ShadingEvalBufferSize];
 
@@ -855,128 +815,115 @@ internal partial class SkiaStreamProcessor
             return colorSpace.GetSKColor(new ReadOnlySpan<double>(evalOut, 0, written), alpha, intent);
         }
 
-        var lut = new uint[PatchTextureLutSize];
+        var lut = new uint[ParametricLutSize];
         ParametricShadingTexture.BuildLut(Eval, domainLo, domainHi, lut);
         return lut;
     }
 
     /// <summary>
-    /// Builds an SKBitmap of size <paramref name="texSize"/>² where each pixel holds the
-    /// final SKColor for the patch at that (u,v). Each (u,v) pixel applies the bilinear
-    /// corner-component blend, then the shading Function and colour-space conversion —
-    /// so step-function and other non-linear outputs are sampled per pixel.
-    /// <para>
-    /// Pixel bytes are written directly into the bitmap's backing buffer (Rgba8888,
-    /// unpremul, 1 byte per channel), avoiding a temporary <c>SKColor[texSize²]</c>
-    /// staging array. The bilinear blend buffer is allocated once for the whole texture.
-    /// </para>
+    /// Submits a function-based patch's (n+1)² grid as an indexed triangle list whose vertices carry
+    /// the LUT coordinate of the patch's bilinear parameter at that grid point (corner convention as
+    /// in <see cref="EvaluatePatchColor"/>). <paramref name="positions"/> must be exactly (n+1)² long:
+    /// DrawVertices takes the vertex count from Array.Length.
     /// </summary>
-    private static SKBitmap BuildPatchTexture(Shading shading, CurrentGraphicsState currentState,
-        double[][] cornerColors, int texSize, uint[]? lut, double domainLo, double domainHi)
+    private void DrawParametricPatchGrid(SKPoint[] positions, double[][] cornerColors, int n, ParametricLut lut)
     {
-        var bitmap = new SKBitmap(texSize, texSize, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-        int components = cornerColors[0].Length;
-
-        // Degenerate stream (Decode array of length 4 → zero colour components): nothing to
-        // sample. Return the zero-initialised (fully transparent) bitmap rather than running
-        // the per-texel loop with an empty interp/Eval input.
-        if (components == 0)
+        double t00 = cornerColors[0][0], t10 = cornerColors[1][0], t11 = cornerColors[2][0], t01 = cornerColors[3][0];
+        int axisLen = n + 1;
+        var texCoords = new SKPoint[axisLen * axisLen];
+        double invN = 1.0 / n;
+        for (int j = 0; j < axisLen; j++)
         {
-            return bitmap;
-        }
-
-        // Fast path: when a Function is present the stream carries a single parametric value,
-        // so the colour is a 1-D function of the bilinear-blended corner scalars. Look it up in
-        // the shading-global LUT instead of evaluating the Function + colour space per texel.
-        if (lut is not null && components == 1)
-        {
-            ParametricShadingTexture.Fill(bitmap.GetPixelSpan(), texSize,
-                cornerColors[0][0], cornerColors[1][0], cornerColors[2][0], cornerColors[3][0],
-                lut, domainLo, domainHi);
-            return bitmap;
-        }
-
-        Span<double> interp = components <= 32 ? stackalloc double[components] : new double[components];
-        float invDen = 1f / (texSize - 1);
-        double alpha = currentState.AlphaConstantNonStroking;
-        RenderingIntent intent = currentState.RenderingIntent;
-        ColorSpaceDetails colorSpace = shading.ColorSpace;
-
-        // Hoist the 4 corner component arrays out of the inner loop — index per slot
-        // once, blend per k. Reads are sequential through cc0..cc3, friendlier to the
-        // prefetcher than the previous cornerColors[0..3][k] pattern.
-        ReadOnlySpan<double> cc0 = cornerColors[0];
-        ReadOnlySpan<double> cc1 = cornerColors[1];
-        ReadOnlySpan<double> cc2 = cornerColors[2];
-        ReadOnlySpan<double> cc3 = cornerColors[3];
-
-        Span<byte> pixelBytes = bitmap.GetPixelSpan();
-        int rowStride = texSize * 4;
-
-        // Per-pixel Eval buffer — keeps the 262 K-iteration inner loop allocation-free.
-        Span<double> patchEvalOut = stackalloc double[ShadingEvalBufferSize];
-
-        for (int j = 0; j < texSize; j++)
-        {
-            float v = j * invDen;
-            float oneMinusV = 1f - v;
-            int rowOffset = j * rowStride;
-            for (int i = 0; i < texSize; i++)
+            // Along a grid row the bilinear parameter is linear in u, between its left and right edge values.
+            double v = j * invN;
+            double left = (1 - v) * t00 + v * t01;
+            double right = (1 - v) * t10 + v * t11;
+            int rowOffset = j * axisLen;
+            for (int i = 0; i < axisLen; i++)
             {
-                float u = i * invDen;
-                float oneMinusU = 1f - u;
-
-                double w00 = oneMinusU * oneMinusV;
-                double w10 = u * oneMinusV;
-                double w11 = u * v;
-                double w01 = oneMinusU * v;
-                for (int k = 0; k < components; k++)
-                {
-                    interp[k] = w00 * cc0[k] + w10 * cc1[k] + w11 * cc2[k] + w01 * cc3[k];
-                }
-
-                int written = shading.Eval(interp, patchEvalOut);
-                SKColor c = colorSpace.GetSKColor(patchEvalOut.Slice(0, written), alpha, intent);
-
-                int idx = rowOffset + i * 4;
-                pixelBytes[idx] = c.Red;
-                pixelBytes[idx + 1] = c.Green;
-                pixelBytes[idx + 2] = c.Blue;
-                pixelBytes[idx + 3] = c.Alpha;
+                double u = i * invN;
+                texCoords[rowOffset + i] = lut.TexCoord((1 - u) * left + u * right);
             }
         }
 
-        return bitmap;
+        _canvas.DrawVertices(SKVertexMode.Triangles, positions, texCoords, null,
+            SKBlendMode.SrcOver, GetGridTriangleIndices(n), lut.Paint);
     }
 
     /// <summary>
-    /// Submits the texture-mapped patch grid as an indexed triangle list with a
-    /// nearest-neighbour bitmap shader. Nearest sampling preserves sharp step-function
-    /// transitions stored in the colour texture (linear filtering would smear them into a
-    /// multi-pixel band). <paramref name="positions"/> / <paramref name="texCoords"/> must
-    /// be exactly (n+1)² long (DrawVertices takes the vertex count from Array.Length);
-    /// <paramref name="indices"/> comes from <see cref="GetGridTriangleIndices"/>.
+    /// The colour mapping of a function-based mesh shading (Types 4–7 with a Function), as one
+    /// shading-global 1-pixel-high LUT image. PDF 32000-1 §8.7.4.5.5–8.7.4.5.8 applies the Function to
+    /// the parametric value interpolated across the mesh, so each vertex carries the LUT coordinate
+    /// <see cref="TexCoord"/> of its value instead of a colour: DrawVertices interpolates the coordinate
+    /// across the triangle and the nearest-sampled LUT applies the Function per pixel. Interpolating
+    /// per-vertex colours would blend the Function's outputs instead, which is wrong for steps,
+    /// stitching and sampled functions.
+    /// <para>
+    /// The coordinates of a triangle are always collinear (v is constant). Raster DrawVertices draws such
+    /// triangles only since Skia m123 (google/skia fc0892a019, SkiaSharp 4.x); older natives drop them.
+    /// </para>
     /// </summary>
-    private void DrawTexturedPatchVertices(Shading shading, CurrentGraphicsState currentState,
-        SKBitmap bitmap, SKPoint[] positions, SKPoint[] texCoords, ushort[] indices)
+    private sealed class ParametricLut : IDisposable
     {
-        // The image / shader / paint are disposed at the end of this method, while it still runs
-        // inside the mesh-picture recording (DrawCoonsMeshUnclipped / DrawTensorMeshUnclipped).
-        // That is safe: DrawVertices records a copy of the paint into the recorder, which takes
-        // its own native ref on the shader, which refs the image (SKImage.FromBitmap copies the
-        // bitmap's pixels). So the recorded mesh picture keeps the texture alive after these
-        // wrappers are disposed, and the page picture in turn keeps the mesh picture alive.
-        // (Verified by MeshShadingDisposalTests.)
-        using var image = SKImage.FromBitmap(bitmap);
-        var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
-        using var shader = image.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp, sampling);
-        using var paint = new SKPaint();
-        paint.Shader = shader;
-        paint.IsAntialias = shading.AntiAlias;
-        paint.BlendMode = currentState.BlendMode.ToSKBlendMode();
+        private readonly double _lo;
+        private readonly double _scale;
 
-        _canvas.DrawVertices(SKVertexMode.Triangles, positions, texCoords, null,
-            SKBlendMode.SrcOver, indices, paint);
+        public ParametricLut(Shading shading, CurrentGraphicsState currentState, double decodeLo, double decodeHi)
+        {
+            // A reversed Decode range covers the same values; the LUT runs low to high either way.
+            _lo = Math.Min(decodeLo, decodeHi);
+            double hi = Math.Max(decodeLo, decodeHi);
+            _scale = hi > _lo ? (ParametricLutSize - 1) / (hi - _lo) : 0;
+
+            // PackRgba lays each entry out as R, G, B, A in memory (little-endian), i.e. one Rgba8888 pixel.
+            uint[] lut = BuildParametricColorLut(shading, currentState, _lo, hi);
+            var info = new SKImageInfo(lut.Length, 1, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            using SKImage image = SKImage.FromPixelCopy(info, MemoryMarshal.AsBytes(lut.AsSpan()));
+
+            // Nearest keeps step-function edges pixel-sharp; Clamp holds the parameter to the Decode range,
+            // as the spec requires. The paint keeps its own native ref on the shader, and the shader on the
+            // image, so their managed wrappers can go now.
+            using SKShader shader = image.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp,
+                new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+            Paint = new SKPaint
+            {
+                Shader = shader,
+                IsAntialias = shading.AntiAlias,
+                BlendMode = currentState.BlendMode.ToSKBlendMode(),
+            };
+        }
+
+        /// <summary>
+        /// The paint that draws vertices carrying <see cref="TexCoord"/> through the LUT. DrawVertices
+        /// records its own copy of it, so disposing this once drawing is done is safe even while still
+        /// recording (MeshShadingDisposalTests).
+        /// </summary>
+        public SKPaint Paint { get; }
+
+        /// <summary>The LUT coordinate of parametric value <paramref name="t"/>: the centre of its texel.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public SKPoint TexCoord(double t)
+        {
+            return new SKPoint((float)((t - _lo) * _scale) + 0.5f, 0.5f);
+        }
+
+        /// <summary>
+        /// The subdivision count of a Coons/Tensor patch whose geometry needs <paramref name="geometric"/>.
+        /// Grid triangles interpolate the parameter linearly where the patch defines it bilinearly; the two
+        /// differ by at most |t00 − t10 + t11 − t01| / (4n²), so n grows until that is within one LUT entry.
+        /// Depends on the patch data only, which keeps the mesh-picture cache CTM-independent.
+        /// </summary>
+        public int Subdivisions(int geometric, double[][] cornerColors)
+        {
+            double twist = Math.Abs(cornerColors[0][0] - cornerColors[1][0] + cornerColors[2][0] - cornerColors[3][0]);
+            int n = (int)Math.Ceiling(Math.Sqrt(twist * _scale / 4));
+            return Math.Min(PatchSubdivisions, Math.Max(geometric, n));
+        }
+
+        public void Dispose()
+        {
+            Paint.Dispose();
+        }
     }
 
     /// <summary>

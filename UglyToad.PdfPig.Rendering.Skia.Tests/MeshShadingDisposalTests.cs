@@ -20,10 +20,10 @@ using Xunit;
 namespace UglyToad.PdfPig.Rendering.Skia.Tests;
 
 /// <summary>
-/// Locks in the disposal-safety invariant of the Coons/Tensor mesh path: the page
-/// <see cref="SKPicture"/> returned by Process() references the per-patch mesh sub-pictures and
-/// their texture image-shaders, but the page-scoped <c>_meshPictureCache</c> (and the textured
-/// patch's image/shader/paint) are disposed before the call returns. This is only safe because
+/// Locks in the disposal-safety invariant of the mesh paths: the page <see cref="SKPicture"/>
+/// returned by Process() references the Coons/Tensor mesh sub-pictures and, for function-based
+/// meshes, the LUT image-shader, but the page-scoped <c>_meshPictureCache</c> (and the LUT's
+/// image/shader/paint) are disposed before the call returns. This is only safe because
 /// the parent page picture and the recorded draw ops hold their own native refs. These tests
 /// rasterise the page picture *after* that disposal has run, so a regression that frees a
 /// still-referenced native (a use-after-free) shows up as a crash, blank output, or unstable
@@ -33,11 +33,13 @@ public class MeshShadingDisposalTests
 {
     public static readonly TheoryData<string, int> MeshDocuments = new()
     {
-        // Type 6 Coons-patch mesh — exercises _meshPictureCache and, where the shading carries a
-        // Function, the textured path (image shader recorded then disposed mid-recording).
+        // Type 6 Coons-patch mesh — exercises _meshPictureCache.
         { "2_shading_type_6_001.pdf", 1 },
         // Mesh-heavy document that paints its shading many times per page (cache hit + replay).
-        { "0000851.pdf", 1 }, { "0000851.pdf", 2 }, { "0000851.pdf", 3 }
+        { "0000851.pdf", 1 }, { "0000851.pdf", 2 }, { "0000851.pdf", 3 },
+        // Function-based meshes of Types 4–7 (LUT image shader recorded then disposed mid-recording).
+        { "PDFBOX-2100-gouraud-RGB-function.pdf", 1 },
+        { "P.pdf", 1 }, { "P.pdf", 2 }, { "P.pdf", 3 }, { "P.pdf", 4 }, { "P.pdf", 5 }, { "P.pdf", 6 }
     };
 
     [Theory]
