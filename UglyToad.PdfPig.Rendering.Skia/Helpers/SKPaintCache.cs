@@ -25,7 +25,12 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
     {
         private readonly bool _isAntialias;
 
-        private readonly Dictionary<int, SKPaint> _cache = new();
+        // Keyed by the paint's inputs, compared by value. A bare hash key handed out the wrong paint
+        // whenever two of them collided: on .NET Framework GrayColor(v) and RGBColor(0, 0, v) always do.
+        // The dash array is compared by reference: strokes under one `d` operator share it.
+        private readonly Dictionary<(IColor Color, double Alpha, bool Stroke, float? StrokeWidth, LineJoinStyle? Join,
+            LineCapStyle? Cap, int DashPhase, IReadOnlyList<double>? DashArray, BlendMode Blend, SKBlendMode? BlendOverride),
+            SKPaint> _cache = new();
         private readonly Dictionary<(bool, BlendMode, byte), SKPaint> _imagePaintCache = new();
 
 #if DEBUG
@@ -48,25 +53,16 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
 #endif
         }
 
-        private static int GetPaintKey(IColor color, double alpha, bool stroke, float? strokeWidth, LineJoinStyle? joinStyle,
-            LineCapStyle? capStyle, LineDashPattern? dashPattern, BlendMode blendMode)
-        {
-            return HashCode.Combine(color, alpha, stroke, strokeWidth, joinStyle, capStyle, GetHash(dashPattern), blendMode);
-        }
-
         public SKPaint GetPaint(IColor? color, double alpha, bool stroke, float? strokeWidth, LineJoinStyle? joinStyle,
             LineCapStyle? capStyle, LineDashPattern? dashPattern, BlendMode blendMode, SKBlendMode? skBlendModeOverride = null)
         {
             color ??= RGBColor.Black;
-            var key = GetPaintKey(color, alpha, stroke, strokeWidth, joinStyle, capStyle, dashPattern, blendMode);
 
-            if (skBlendModeOverride.HasValue)
-            {
-                // The override is a raw Skia blend mode that has no PDF BlendMode equivalent (e.g.
-                // SKBlendMode.Src for the knockout stroke of an atomic fill+stroke). Fold it into the
-                // key so it never aliases a normal cached paint.
-                key = HashCode.Combine(key, skBlendModeOverride.Value);
-            }
+            // The override is a raw Skia blend mode that has no PDF BlendMode equivalent (e.g.
+            // SKBlendMode.Src for the knockout stroke of an atomic fill+stroke); it is part of the
+            // key so it never aliases a normal cached paint.
+            var key = (color, alpha, stroke, strokeWidth, joinStyle, capStyle,
+                dashPattern?.Phase ?? 0, dashPattern?.Array, blendMode, skBlendModeOverride);
 
             if (_cache.TryGetValue(key, out var paint))
             {
@@ -93,21 +89,6 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
             _cache[key] = paint;
 
             return paint;
-        }
-
-        private static int GetHash(LineDashPattern? dashPattern)
-        {
-            if (!dashPattern.HasValue)
-            {
-                return 0;
-            }
-
-            int key = dashPattern.Value.Phase;
-            for (int n = 0; n < dashPattern.Value.Array.Count; n++)
-            {
-                key = (key * 31) ^ dashPattern.Value.Array[n].GetHashCode();
-            }
-            return key;
         }
 
         public SKPaint GetPaint(IPdfImage pdfImage, BlendMode blendMode, double alpha)

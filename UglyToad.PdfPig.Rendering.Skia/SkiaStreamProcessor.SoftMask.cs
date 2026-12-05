@@ -14,17 +14,42 @@
 
 using System;
 using SkiaSharp;
+using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Graphics;
 using UglyToad.PdfPig.Graphics.Core;
 using UglyToad.PdfPig.Rendering.Skia.Helpers;
+using UglyToad.PdfPig.Tokens;
 
 namespace UglyToad.PdfPig.Rendering.Skia
 {
     internal partial class SkiaStreamProcessor
     {
         /// <summary>
-        /// Renders a soft mask's transparency group into an offscreen <see cref="SKImage"/>
-        /// covering the full page bounds, ready to be applied via DstIn at PopState time.
+        /// A soft mask ready to be applied by <see cref="CompositeSoftMask"/>: an alpha-only
+        /// <see cref="Image"/> of the mask over <see cref="Bounds"/> (page units: the area its group
+        /// draws; no image when it draws nothing), and the <see cref="Backdrop"/> that is the mask's
+        /// value everywhere else.
+        /// </summary>
+        private readonly struct SoftMaskImage
+        {
+            public readonly SKImage? Image;
+            public readonly SKRect Bounds;
+            public readonly SKColor Backdrop;
+            public readonly bool Luminosity;
+
+            public SoftMaskImage(SKImage? image, SKRect bounds, SKColor backdrop, bool luminosity)
+            {
+                Image = image;
+                Bounds = bounds;
+                Backdrop = backdrop;
+                Luminosity = luminosity;
+            }
+        }
+
+        /// <summary>
+        /// Renders a soft mask's transparency group into an alpha-only <see cref="SKImage"/>, ready
+        /// to be applied via DstIn by <see cref="CompositeSoftMask"/>. Returns <see langword="null"/>
+        /// when no raster surface can be created.
         /// <para>
         /// The mask is rasterised at 2× page resolution to keep luminosity edges sharp once
         /// the host SKPicture is later played back to a higher-DPI surface. The rendering CTM
@@ -32,21 +57,49 @@ namespace UglyToad.PdfPig.Rendering.Skia
         /// mask's shape lands at the same device pixels as the layer it will mask.
         /// </para>
         /// <para>
-        /// For /Luminosity masks the canvas is pre-cleared with the mask's BC (back-drop)
-        /// colour, typically black, so the soft mask's transparency group is composited
-        /// against the spec-mandated opaque backdrop. The DstIn paint then uses
-        /// <see cref="SKColorFilter.CreateLumaColor"/> to convert the resulting RGB to alpha.
+        /// The page picture keeps every mask image alive, so only what is needed is kept. The group
+        /// is a form XObject, clipped to its BBox (PDF 32000-1 §8.10.1), so only that part of the page
+        /// gets pixels; outside it the mask is just its backdrop, see <see cref="CompositeSoftMask"/>.
+        /// And only the 8-bit alpha that DstIn consumes is kept. A full-page RGBA mask cost 7.6 MiB
+        /// per masked paint on an A4 page.
+        /// </para>
+        /// <para>
+        /// For /Luminosity masks the group is composited onto the mask's BC (back-drop) colour,
+        /// typically black, as the spec requires, and <see cref="SKColorFilter.CreateLumaColor"/>
+        /// turns the result into alpha. /Alpha masks keep the group's own alpha.
         /// </para>
         /// </summary>
-        private SKImage? RenderSoftMaskToImage(SoftMask softMask)
+        private SoftMaskImage? RenderSoftMaskToImage(SoftMask softMask)
         {
             const int superSample = 2;
-            int pixelWidth = Math.Max(1, (int)Math.Ceiling(_width * superSample));
-            int pixelHeight = Math.Max(1, (int)Math.Ceiling(_height * superSample));
+            SKColor backdrop = softMask.GetSoftMaskBackdrop();
+            bool luminosity = softMask.Subtype == SoftMaskType.Luminosity;
+            SKRect area = SKRect.Create(0, 0, _width, _height);
 
-            var info = new SKImageInfo(pixelWidth, pixelHeight, SKColorType.Rgba8888, SKAlphaType.Premul);
-            using var surface = SKSurface.Create(info);
-            if (surface is null)
+            // The group's BBox in page coordinates: form space → form Matrix → CTM at the gs → Y-flip.
+            SKMatrix formMatrix = PdfPigExtensions.ReadFormMatrix(softMask.TransparencyGroup, PdfScanner).ToSkMatrix();
+            SKRect? bbox = TryGetRectangle(softMask.TransparencyGroup.StreamDictionary, NameToken.Bbox, out PdfRectangle b)
+                ? b.ToSKRect().Standardized
+                : null;
+            if (bbox.HasValue)
+            {
+                SKRect bboxOnPage = _yAxisInvertMatrix.PreConcat(_softMaskMatrix).PreConcat(formMatrix).MapRect(bbox.Value);
+                if (!bboxOnPage.IntersectsWith(area))
+                {
+                    return new SoftMaskImage(null, SKRect.Empty, backdrop, luminosity);
+                }
+
+                area.Intersect(bboxOnPage);
+            }
+
+            // Pixels on the full-page 2× grid, trimmed to that area.
+            var pixels = new SKRectI(
+                (int)Math.Floor(area.Left * superSample), (int)Math.Floor(area.Top * superSample),
+                (int)Math.Ceiling(area.Right * superSample), (int)Math.Ceiling(area.Bottom * superSample));
+
+            using var surface = SKSurface.Create(new SKImageInfo(pixels.Width, pixels.Height, SKColorType.Rgba8888, SKAlphaType.Premul));
+            using var alphaSurface = SKSurface.Create(new SKImageInfo(pixels.Width, pixels.Height, SKColorType.Alpha8, SKAlphaType.Premul));
+            if (surface is null || alphaSurface is null)
             {
                 return null;
             }
@@ -56,15 +109,23 @@ namespace UglyToad.PdfPig.Rendering.Skia
             // Backdrop — for /Luminosity masks the source group is composited over an opaque
             // backdrop (BC entry, defaulting to black in the group's colour space). For /Alpha
             // masks the colour is irrelevant since only the alpha channel is consumed.
-            SKColor backdrop = softMask.GetSoftMaskBackdrop();
             maskCanvas.Clear(backdrop);
 
-            // Match the main canvas: 2× supersample, then PDF Y-flip, then the CTM captured at
-            // the moment /gs activated this soft mask. The mask form's content stream then
-            // runs as if it were drawing on the main canvas at the time of activation.
+            // Match the main canvas: 2× supersample (offset to the trimmed area), then PDF Y-flip,
+            // then the CTM captured at the moment /gs activated this soft mask. The mask form's
+            // content stream then runs as if it were drawing on the main canvas at the time of
+            // activation, clipped to its BBox.
+            maskCanvas.Translate(-pixels.Left, -pixels.Top);
             maskCanvas.Scale(superSample, superSample);
             maskCanvas.Concat(in _yAxisInvertMatrix);
             maskCanvas.Concat(in _softMaskMatrix);
+            if (bbox.HasValue)
+            {
+                SKMatrix groupSpace = maskCanvas.TotalMatrix;
+                maskCanvas.Concat(in formMatrix);
+                maskCanvas.ClipRect(bbox.Value, SKClipOperation.Intersect, true);
+                maskCanvas.SetMatrix(in groupSpace);
+            }
 
             var savedCanvas = _canvas;
             _canvas = maskCanvas;
@@ -94,7 +155,54 @@ namespace UglyToad.PdfPig.Rendering.Skia
                 maskState.OutputIntentProfile = savedOutputIntentProfile;
             }
 
-            return surface.Snapshot();
+            // Keep only what DstIn consumes: the luminosity (or alpha), as 8-bit alpha.
+            using SKImage rgba = surface.Snapshot();
+            using SKColorFilter? luma = luminosity ? SKColorFilter.CreateLumaColor() : null;
+            using var toAlpha = new SKPaint();
+            toAlpha.BlendMode = SKBlendMode.Src;
+            toAlpha.ColorFilter = luma;
+            alphaSurface.Canvas.DrawImage(rgba, 0, 0, SKSamplingOptions.Default, toAlpha);
+
+            var bounds = new SKRect(pixels.Left / (float)superSample, pixels.Top / (float)superSample,
+                pixels.Right / (float)superSample, pixels.Bottom / (float)superSample);
+            return new SoftMaskImage(alphaSurface.Snapshot(), bounds, backdrop, luminosity);
+        }
+
+        /// <summary>
+        /// Multiplies the current layer by the soft mask (DstIn): by its image over its bounds,
+        /// and by its backdrop's value everywhere else.
+        /// </summary>
+        private void CompositeSoftMask(in SoftMaskImage mask)
+        {
+            int saveCount = _canvas.Save();
+            try
+            {
+                // The mask was rendered in page coordinates; clear the CTM so it lands 1:1 on
+                // them regardless of any transforms applied while drawing what it masks.
+                _canvas.SetMatrix(SKMatrix.Identity);
+
+                using var maskPaint = new SKPaint();
+                maskPaint.BlendMode = SKBlendMode.DstIn;
+                if (mask.Image is not null)
+                {
+                    _canvas.DrawImage(mask.Image, mask.Bounds, maskPaint);
+                    _canvas.ClipRect(mask.Bounds, SKClipOperation.Difference);
+                }
+
+                // Elsewhere the mask is the backdrop: the luminosity of BC, or nothing for /Alpha.
+                // A white luminosity backdrop is 1 there, which leaves the layer as it is.
+                if (!mask.Luminosity || mask.Backdrop != SKColors.White)
+                {
+                    using SKColorFilter? luma = mask.Luminosity ? SKColorFilter.CreateLumaColor() : null;
+                    maskPaint.Color = mask.Backdrop;
+                    maskPaint.ColorFilter = luma;
+                    _canvas.DrawPaint(maskPaint);
+                }
+            }
+            finally
+            {
+                _canvas.RestoreToCount(saveCount);
+            }
         }
 
         /// <summary>
@@ -151,17 +259,17 @@ namespace UglyToad.PdfPig.Rendering.Skia
             // only nulls the field, it does not also dispose the SKPath inside the closure.
             SKPath? savedPath = _currentPath;
             _currentPath = null;
-            SKImage? maskImage;
+            SoftMaskImage? rendered;
             try
             {
-                maskImage = RenderSoftMaskToImage(softMask);
+                rendered = RenderSoftMaskToImage(softMask);
             }
             finally
             {
                 _currentPath = savedPath;
             }
 
-            if (maskImage is null)
+            if (rendered is not { } mask)
             {
                 draw();
                 return;
@@ -177,26 +285,7 @@ namespace UglyToad.PdfPig.Rendering.Skia
                 try
                 {
                     draw();
-
-                    int saveCount = _canvas.Save();
-                    try
-                    {
-                        // Mask image was rendered into device-pixel space covering the full
-                        // page; clear the CTM so the subsequent DrawImage lands 1:1 against
-                        // those pixels regardless of any transforms applied during the draw.
-                        _canvas.SetMatrix(SKMatrix.Identity);
-
-                        using var maskPaint = new SKPaint();
-                        maskPaint.BlendMode = SKBlendMode.DstIn;
-                        maskPaint.ColorFilter = softMask.Subtype == SoftMaskType.Luminosity
-                            ? SKColorFilter.CreateLumaColor()
-                            : null;
-                        _canvas.DrawImage(maskImage, SKRect.Create(0, 0, _width, _height), maskPaint);
-                    }
-                    finally
-                    {
-                        _canvas.RestoreToCount(saveCount);
-                    }
+                    CompositeSoftMask(in mask);
                 }
                 finally
                 {
@@ -205,7 +294,7 @@ namespace UglyToad.PdfPig.Rendering.Skia
             }
             finally
             {
-                maskImage.Dispose();
+                mask.Image?.Dispose();
             }
         }
     }

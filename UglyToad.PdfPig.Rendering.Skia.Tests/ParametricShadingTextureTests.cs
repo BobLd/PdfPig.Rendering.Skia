@@ -34,12 +34,6 @@ namespace UglyToad.PdfPig.Rendering.Skia.Tests
             return new SKColor(g, g, g, 255);
         }
 
-        // Hard step evaluator: black below 0.5, white at/above 0.5.
-        private static SKColor Step(double t)
-        {
-            return t < 0.5 ? new SKColor(0, 0, 0, 255) : new SKColor(255, 255, 255, 255);
-        }
-
         [Fact]
         public void PackRgba_PlacesChannelsInRgbaLittleEndianByteOrder()
         {
@@ -52,77 +46,18 @@ namespace UglyToad.PdfPig.Rendering.Skia.Tests
         }
 
         [Fact]
-        public void Fill_LinearEvaluator_MatchesDirectPerTexelEvalWithinOneLevel()
+        public void BuildLut_SamplesTheRangeUniformlyIncludingBothEnds()
         {
-            const int texSize = 16;
-            const int n = 1024;
-            const double cc0 = 0.0, cc1 = 1.0, cc2 = 0.5, cc3 = 0.25;
-            const double lo = 0.0, hi = 1.0;
+            uint[] lut = new uint[5];
+            ParametricShadingTexture.BuildLut(Grey, 0.0, 1.0, lut);
 
-            uint[] lut = new uint[n];
-            ParametricShadingTexture.BuildLut(Grey, lo, hi, lut);
-
-            byte[] pixels = new byte[texSize * texSize * 4];
-            ParametricShadingTexture.Fill(pixels, texSize, cc0, cc1, cc2, cc3, lut, lo, hi);
-
-            double invDen = 1.0 / (texSize - 1);
-            for (int j = 0; j < texSize; j++)
+            // Entries at t = 0, 0.25, 0.5, 0.75 and 1.
+            byte[] expected = [0, 64, 128, 191, 255];
+            for (int k = 0; k < lut.Length; k++)
             {
-                double v = j * invDen;
-                for (int i = 0; i < texSize; i++)
-                {
-                    double u = i * invDen;
-                    double t = (1 - u) * (1 - v) * cc0 + u * (1 - v) * cc1 + u * v * cc2 + (1 - u) * v * cc3;
-                    SKColor expected = Grey(t);
-
-                    int idx = (j * texSize + i) * 4;
-                    Assert.True(Math.Abs(pixels[idx] - expected.Red) <= 1, $"R mismatch at ({i},{j})");
-                    Assert.True(Math.Abs(pixels[idx + 1] - expected.Green) <= 1, $"G mismatch at ({i},{j})");
-                    Assert.True(Math.Abs(pixels[idx + 2] - expected.Blue) <= 1, $"B mismatch at ({i},{j})");
-                    Assert.Equal(expected.Alpha, pixels[idx + 3]);
-                }
+                Assert.Equal(expected[k], (byte)lut[k]);
+                Assert.Equal(255u, lut[k] >> 24);
             }
-        }
-
-        [Fact]
-        public void Fill_StepEvaluator_KeepsBoundaryWithinOneTexel()
-        {
-            const int texSize = 64;
-            const int n = 1024;
-            // Corners chosen so t == u along every row (v drops out): t boundary at u = 0.5.
-            const double cc0 = 0.0, cc1 = 1.0, cc2 = 1.0, cc3 = 0.0;
-            const double lo = 0.0, hi = 1.0;
-
-            uint[] lut = new uint[n];
-            ParametricShadingTexture.BuildLut(Step, lo, hi, lut);
-
-            byte[] pixels = new byte[texSize * texSize * 4];
-            ParametricShadingTexture.Fill(pixels, texSize, cc0, cc1, cc2, cc3, lut, lo, hi);
-
-            // Bottom row (j = 0): first texel that came out white.
-            int firstWhiteActual = -1;
-            for (int i = 0; i < texSize; i++)
-            {
-                if (pixels[i * 4] == 255)
-                {
-                    firstWhiteActual = i;
-                    break;
-                }
-            }
-
-            double invDen = 1.0 / (texSize - 1);
-            int firstWhiteExpected = -1;
-            for (int i = 0; i < texSize; i++)
-            {
-                double u = i * invDen;
-                if (!(u < 0.5))
-                {
-                    firstWhiteExpected = i;
-                    break;
-                }
-            }
-
-            Assert.InRange(firstWhiteActual, firstWhiteExpected - 1, firstWhiteExpected + 1);
         }
     }
 }

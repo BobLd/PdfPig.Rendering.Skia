@@ -366,4 +366,5 @@ FodyWeavers.xsd
 TemplateEngineHost/
 /.claude/settings.local.json
 /.idea
-/docs
+/docs/*
+!/docs/SKMESH-UPGRADE-ANALYSIS.md

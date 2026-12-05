@@ -106,7 +106,7 @@ internal partial class SkiaStreamProcessor
     /// curves each depend on only one of u/v, so each is evaluated once per axis
     /// (4·(n+1) cubic-Bézier evaluations — a ~17× drop versus evaluating per cell at n = 32) and
     /// the per-vertex blend reuses those samples. Shared by the Gouraud
-    /// (<see cref="TessellateAndDrawCoonsPatch"/>) and textured (<see cref="DrawCoonsPatchTextured"/>)
+    /// (<see cref="TessellateAndDrawCoonsPatch"/>) and function (<see cref="DrawCoonsPatchParametric"/>)
     /// paths so the surface formula lives in exactly one place.
     /// </summary>
     private static void SampleCoonsPatchGrid(ReadOnlySpan<SKPoint> pts, int n, Span<SKPoint> grid)
@@ -170,29 +170,21 @@ internal partial class SkiaStreamProcessor
     }
 
     /// <summary>
-    /// Draws a Coons patch via texture mapping: builds a per-pixel-evaluated colour bitmap,
-    /// triangulates the patch surface with texture coordinates, and lets Skia sample the
-    /// bitmap at every output pixel. This gives correct step-function / stitched-Type-3
-    /// rendering that vertex-colour Gouraud cannot.
+    /// Draws a Coons patch of a function-based shading: triangulates the patch surface with the
+    /// LUT coordinate of the parameter at each grid vertex, so Skia applies the Function at every
+    /// output pixel. This gives correct step-function / stitched-Type-3 rendering that
+    /// vertex-colour Gouraud cannot. See <see cref="ParametricLut"/>.
     /// </summary>
-    private void DrawCoonsPatchTextured(Shading shading, CurrentGraphicsState currentState,
-        ReadOnlySpan<SKPoint> pts, double[][] cornerColors, uint[]? lut, double domainLo, double domainHi)
+    private void DrawCoonsPatchParametric(ReadOnlySpan<SKPoint> pts, double[][] cornerColors, ParametricLut lut)
     {
-        using var bitmap = BuildPatchTexture(shading, currentState, cornerColors, PatchTextureSize, lut, domainLo, domainHi);
+        // Subdivide proportionally to the patch size, as the Gouraud path does (see
+        // ComputePatchSubdivisions), and further where the parameter is strongly bilinear.
+        int n = lut.Subdivisions(ComputePatchSubdivisions(pts), cornerColors);
 
-        // Subdivide proportionally to the patch size, matching the Gouraud path.
-        // See ComputePatchSubdivisions.
-        int n = ComputePatchSubdivisions(pts);
-        System.Diagnostics.Debug.Assert(n <= PatchSubdivisions);
-
-        // Exact-size positions (DrawVertices takes the vertex count from Array.Length);
-        // texture coordinates and the triangulation depend only on n and come from the
-        // shared caches.
-        int axisLen = n + 1;
-        var positions = new SKPoint[axisLen * axisLen];
+        // Exact-size positions: DrawVertices takes the vertex count from Array.Length.
+        var positions = new SKPoint[(n + 1) * (n + 1)];
         SampleCoonsPatchGrid(pts, n, positions);
-        DrawTexturedPatchVertices(shading, currentState, bitmap,
-            positions, GetPatchTexCoords(n), GetGridTriangleIndices(n));
+        DrawParametricPatchGrid(positions, cornerColors, n, lut);
     }
 
     /// <summary>De Casteljau evaluation of a cubic Bézier curve at parameter <paramref name="t"/>.</summary>

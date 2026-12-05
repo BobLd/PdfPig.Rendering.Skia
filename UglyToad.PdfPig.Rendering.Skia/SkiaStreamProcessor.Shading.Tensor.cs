@@ -113,7 +113,7 @@ internal partial class SkiaStreamProcessor
     /// is the row-major 4×4 control grid (see <see cref="BuildTensorControlGrid"/>). Bernstein
     /// bases are computed once per axis and reused; <see cref="EvaluateTensorSurface"/> does the
     /// per-vertex blend. Shared by the Gouraud (<see cref="TessellateAndDrawTensorPatch"/>) and
-    /// textured (<see cref="DrawTensorPatchTextured"/>) paths so the surface evaluation lives in
+    /// function (<see cref="DrawTensorPatchParametric"/>) paths so the surface evaluation lives in
     /// exactly one place.
     /// </summary>
     private static void SampleTensorPatchGrid(ReadOnlySpan<SKPoint> p, int n, Span<SKPoint> grid)
@@ -143,31 +143,23 @@ internal partial class SkiaStreamProcessor
     }
 
     /// <summary>
-    /// Draws a Tensor-product patch via texture mapping. See <see cref="DrawCoonsPatchTextured"/>.
+    /// Draws a Tensor-product patch of a function-based shading. See <see cref="DrawCoonsPatchParametric"/>.
     /// </summary>
-    private void DrawTensorPatchTextured(Shading shading, CurrentGraphicsState currentState,
-        ReadOnlySpan<SKPoint> tcp, double[][] cornerColors, uint[]? lut, double domainLo, double domainHi)
+    private void DrawTensorPatchParametric(ReadOnlySpan<SKPoint> tcp, double[][] cornerColors, ParametricLut lut)
     {
-        using SKBitmap bitmap = BuildPatchTexture(shading, currentState, cornerColors, PatchTextureSize, lut, domainLo, domainHi);
-
         // Row-major 4×4 control grid lives on the stack — saves the heap allocation the
         // SKPoint[,] form paid per patch.
         Span<SKPoint> p = stackalloc SKPoint[16];
         BuildTensorControlGrid(tcp, p);
 
-        // Subdivide proportionally to the patch size, matching the Gouraud path.
-        // See ComputePatchSubdivisions.
-        int n = ComputePatchSubdivisions(p);
-        System.Diagnostics.Debug.Assert(n <= PatchSubdivisions);
+        // Subdivide proportionally to the patch size, as the Gouraud path does (see
+        // ComputePatchSubdivisions), and further where the parameter is strongly bilinear.
+        int n = lut.Subdivisions(ComputePatchSubdivisions(p), cornerColors);
 
-        // Exact-size positions (DrawVertices takes the vertex count from Array.Length);
-        // texture coordinates and the triangulation depend only on n and come from the
-        // shared caches.
-        int axisLen = n + 1;
-        var positions = new SKPoint[axisLen * axisLen];
+        // Exact-size positions: DrawVertices takes the vertex count from Array.Length.
+        var positions = new SKPoint[(n + 1) * (n + 1)];
         SampleTensorPatchGrid(p, n, positions);
-        DrawTexturedPatchVertices(shading, currentState, bitmap,
-            positions, GetPatchTexCoords(n), GetGridTriangleIndices(n));
+        DrawParametricPatchGrid(positions, cornerColors, n, lut);
     }
 
     /// <summary>

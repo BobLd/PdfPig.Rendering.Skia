@@ -148,7 +148,7 @@ public class CancellationTests
             $"<< /Type /XObject /Subtype /Form /BBox [0 0 90 90] /Filter /ASCIIHexDecode /Length {appearance.Length} >>\nstream\n{appearance}\nendstream"
         ];
 
-        return BuildPdf(objects);
+        return Helper.BuildPdf(objects);
     }
 
     [Fact]
@@ -220,7 +220,7 @@ public class CancellationTests
             $"<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceRGB >> /Filter /ASCIIHexDecode /Length {group.Length} >>\nstream\n{group}\nendstream"
         ];
 
-        return BuildPdf(objects);
+        return Helper.BuildPdf(objects);
     }
 
     [Fact]
@@ -316,39 +316,7 @@ public class CancellationTests
             $"<< /Filter /ASCIIHexDecode /Length {glyph.Length} >>\nstream\n{glyph}\nendstream"
         ];
 
-        return BuildPdf(objects);
-    }
-
-    /// <summary>
-    /// Writes the objects (numbered from 1, the first being the catalog) as a PDF with a
-    /// cross-reference table. Characters are written as single bytes (Latin-1).
-    /// </summary>
-    private static byte[] BuildPdf(string[] objects)
-    {
-        var builder = new StringBuilder("%PDF-1.7\n");
-        var offsets = new int[objects.Length];
-        for (int i = 0; i < objects.Length; i++)
-        {
-            offsets[i] = builder.Length;
-            builder.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n");
-        }
-
-        int xref = builder.Length;
-        builder.Append($"xref\n0 {objects.Length + 1}\n0000000000 65535 f \n");
-        foreach (int offset in offsets)
-        {
-            builder.Append($"{offset:D10} 00000 n \n");
-        }
-
-        builder.Append($"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF");
-        string text = builder.ToString();
-        var bytes = new byte[text.Length];
-        for (int i = 0; i < text.Length; i++)
-        {
-            bytes[i] = (byte)text[i];
-        }
-
-        return bytes;
+        return Helper.BuildPdf(objects);
     }
 
     private static string ToHex(string text)
