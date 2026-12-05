@@ -149,7 +149,9 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
         public static SKRect ToSKRect(this PdfRectangle rect)
         {
             float left = (float)rect.Left;
-            float bottom = (float)rect.BottomLeft.Y;
+            // Bottom, not BottomLeft.Y: a rectangle built from an array whose corners come in either
+            // order (PDF allows [x1 y2 x2 y1]) keeps them as given, so BottomLeft can be its top.
+            float bottom = (float)rect.Bottom;
             float right = left + (float)rect.Width;
             float top = bottom + (float)rect.Height;
             return new SKRect(left, top, right, bottom);

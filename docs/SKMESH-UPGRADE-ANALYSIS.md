@@ -316,7 +316,78 @@ The raster gains come from the Type 4 pages: one triangle instead of 16,384 sub-
   - This is probably the same m159 edge anti-aliasing change that moved the goldens (not verified).
 - **Recorded text pages hold about 25 % less native memory.** Freed on dispose: 2108.11480 5.7 → 4.2 MiB, cat-genetics 4.4 → 3.3 MiB.
 
-**Side observation, unrelated to this change.** 0000851's five page pictures hold about **560 MiB** of native memory in all three builds, roughly 112 MiB per page. That deserves a separate look. The likely cause is the 2×-resolution soft-mask images, but this is not verified.
+**Side observation, unrelated to this change.** 0000851's five page pictures hold about **560 MiB** of native memory in all three builds, roughly 112 MiB per page. The cause turned out to be its soft masks; it is fixed in §6.
+
+---
+
+## 6. Soft-mask memory (0000851, 2026-12-04)
+
+### 6.1 Cause
+
+- Every painting operation under a soft mask (and every masked transparency group) rendered the mask group into a fresh **full-page, 2×, RGBA** image. The page picture keeps each such image alive.
+- 0000851 has 13–14 luminosity masks per A4 page at about 7.6 MiB each, which is the ~112 MiB per page.
+- It has no images at all. Most of its masks have a `BBox` of 1–16 % of the page.
+
+### 6.2 Approaches measured
+
+Same BenchmarkDotNet harness as §5.5, comparing against the committed raster masks:
+
+| | Raster (before) | Vector masks | Crop to drawn area + A8 | **Crop to `BBox` + A8 (kept)** |
+|---|---|---|---|---|
+| 0000851, native memory held (5 pages) | 551 MiB | 38 MiB | 168 MiB | **62 MiB** |
+| 0000851 p1 record | 180 ms | 110 ms | 309 ms | **167 ms** |
+| 0000851 p1 redraw at 2× | 33.2 ms | **102.4 ms** | 32.7 ms | **32.9 ms** |
+| 0000851 p1 record + one draw | 210 ms | 199 ms | 332 ms | **193 ms** |
+| GWG1610 record / redraw / record + one draw | 12.3 / 1.8 / 13.3 ms | 8.9 / 2.9 / 14.2 ms | 11.1 / 1.5 / 12.5 ms | 11.1 / 1.5 / 12.8 ms |
+| GWG168 record / redraw / record + one draw | 7.9 / 1.0 / 9.0 ms | 6.1 / 1.3 / 9.4 ms | 7.1 / 1.0 / 8.3 ms | 7.0 / 1.0 / 8.0 ms |
+| GWG166 record / redraw / record + one draw | 12.5 / 0.74 / 13.3 ms | 12.4 / 0.73 / 13.4 ms | 14.0 / 0.82 / 14.9 ms | 13.8 / 0.80 / 14.5 ms |
+
+- **Vector masks** record the group into an `SKPicture` and composite it through a picture shader.
+  - Memory and recording improve a lot.
+  - But Skia re-rasterises the mask tiles on every redraw: 0000851's 14 × 8 MB tiles don't fit its tile cache. Redrawing an existing picture gets up to **3.2× slower**.
+  - Rejected: viewers redraw pictures while scrolling and zooming. The patch is kept locally, untracked, as `docs/vector-soft-masks.patch`.
+- **Crop to the drawn area** records the group with an R-tree and uses the trimmed cull rect.
+  - It didn't shrink 0000851's masks, because they paint with `sh`, which Skia treats as unbounded.
+  - The extra record/replay pass made recording 72 % slower.
+- **Crop to the `BBox`**, the version kept:
+  - The group is a form XObject, clipped to its `BBox` (§8.10.1). Only the `BBox` mapped through the group's `/Matrix`, the CTM at the `gs` and the Y-flip gets pixels, and the group is clipped to it.
+  - Outside it the layer is multiplied by the backdrop's own value: the luminosity of `BC`, or 0 for `/Alpha`. This is skipped when `BC` is white.
+  - The mask is stored as **8-bit alpha**: luminosity, or the group's alpha.
+  - 0000851 gets 8.9× less memory and is faster on every measure. GWG166 (image masks, which don't shrink) is about 1 ms (~10 %) slower to record, from the one-off alpha conversion.
+
+### 6.3 Bugs found and fixed on the way
+
+- **Form-level `/Alpha` masks were applied as luminosity.**
+  - A mask on a transparency-group form used the luma filter unconditionally, so a black but opaque `/Alpha` mask hid everything.
+  - The per-paint path already respected the subtype; both paths now do.
+- **`SkiaExtensions.ToSKRect(PdfRectangle)` built the rect from `BottomLeft.Y`.**
+  - `PdfRectangle(x1, y1, x2, y2)` keeps the corners as given, and PDF allows `[x1 y2 x2 y1]`; GWG168's mask groups use it. So a reversed rectangle landed one height away.
+  - It now uses `Bottom`, which gives the same result for normal rectangles. This also fixes reversed annotation `/Rect` and `/BBox` arrays, which go through the same helper.
+- **`SKPaintCache` handed out wrong paints on .NET Framework.**
+  - It was keyed by a bare `int` hash with no equality check. On netfx, `RGBColor(0, 0, v)` hashes like `GrayColor(v)`, because netfx's `ValueTuple` hashing isn't randomised. A white gray fill on a page that had used blue therefore drew blue.
+  - Found because `SoftMaskBackdropTests` failed on net472 only, on HEAD too.
+  - The key is now the inputs themselves, as a tuple compared by value. The dash array is compared by reference, which strokes under one `d` operator share.
+
+### 6.4 Output and tests
+
+- **Goldens.** Nine soft-mask goldens moved slightly and were regenerated:
+  - GWG1610, GWG1611, GWG168 and GWG169, each with its `_icc_intent` twin;
+  - Pig Production Handbook p1.
+- **Why the change is an improvement.** The A8 luminosity is rounded once at record time. On the four GWG pages the result is **closer to the pages' own reference images**:
+
+  | Page | Before | After |
+  |---|---|---|
+  | GWG168 | 2.25 | 1.82 |
+  | GWG169 | 3.15 | 2.96 |
+  | GWG1610 | 5.65 | 5.21 |
+  | GWG1611 | 2.87 | 2.86 |
+
+  The figures are the mean absolute error between each page's masked test row and its reference row.
+- **New `SoftMaskBackdropTests`** (8 cases):
+  - the backdrop's value outside the group, for black and white `BC` and `/Alpha`, on both paths;
+  - `BBox` clipping under `/Matrix`, with corners in either order.
+  - RED on the old code: the form-level `/Alpha` case.
+  - A mutation check (dropping the outside pass) makes the black-backdrop and `/Alpha` cases fail.
 
 ---
 

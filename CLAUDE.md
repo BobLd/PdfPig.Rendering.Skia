@@ -60,6 +60,7 @@ Assets are read from the **source tree**, not the build output — `Helper` reso
 | `CancellationTests` | `CancellationToken` honoured mid-render and before start (uses `SpecificTestDocuments/`). |
 | `ConcurrencyTests` | Parallel renders must be byte-identical — guards `SkiaFontCache`. |
 | `MeshShadingDisposalTests` | Mesh pictures stay valid after `Cleanup()` disposal. |
+| `SoftMaskBackdropTests` | Soft masks: the backdrop's value outside the group, `/Alpha` vs `/Luminosity`, `BBox` clipping under `/Matrix` (synthetic PDFs). |
 | `ParametricShadingTextureTests` | Pure unit tests for the parametric colour LUT. |
 | `FunctionMeshShadingTests` | Types 4–7 with a `/Function` apply it to the *interpolated* parameter (synthetic step-function meshes). |
 | `FreeFormGouraudAllocationTests` | Painting a small Type 4 mesh must not allocate the full 4 096-triangle batch (modern .NET only). |
@@ -114,7 +115,12 @@ Rendering is **cancellable** via the `GetPageAsSKPicture(document, pageNumber, c
   - `.Glyph.cs` — text/glyph rendering via HarfBuzz
   - `.Path.cs` — fill/stroke path operations
   - `.Image.cs` — image and image-mask rendering
-  - `.SoftMask.cs` — `/SMask` support. Renders the mask's transparency group to an offscreen `SKImage` at 2× page resolution (keeps luminosity edges sharp when the picture is later replayed at higher DPI), pre-cleared with the `/Luminosity` backdrop colour `BC`, then applies it with `DstIn` + `SKColorFilter.CreateLumaColor`. Per PDF 1.7 §11.6.5.2 a graphics-state soft mask applies to *every* painting operation while in scope, not just to whole form groups — hence both a form-level path and a per-paint wrapper.
+  - `.SoftMask.cs` — `/SMask` support. Per PDF 1.7 §11.6.5.2 a graphics-state soft mask applies to *every* painting operation while in scope, not just to whole form groups. Hence there is both a form-level path and a per-paint wrapper, and both go through `RenderSoftMaskToImage` and `CompositeSoftMask`.
+    - **Rendering.** The mask's transparency group is rendered offscreen at 2× page resolution, which keeps luminosity edges sharp when the picture is later replayed at higher DPI. The offscreen surface is pre-cleared with the `/Luminosity` backdrop colour `BC`.
+    - **Storage.** The page picture keeps every mask image alive, so each mask is cropped to the group's `BBox` and stored as an 8-bit alpha image. The `BBox` is mapped through the group's `/Matrix` and the CTM at the `gs`, and the group is clipped to it. The alpha is the luminosity for `/Luminosity` masks and the group's alpha for `/Alpha` masks.
+    - **Compositing.** The image is applied with `DstIn`, and everywhere outside it the layer is multiplied by the backdrop's own value.
+    - ⚠️ **Don't store full-page RGBA masks.** They cost 7.6 MiB per masked paint on an A4 page; `0000851.pdf`'s pictures held 551 MiB before this design and 62 MiB after. `SoftMaskBackdropTests` covers the outside-the-`BBox` value, reversed `BBox` corners and `/Alpha` on both paths.
+    - **Vector masks were tried and rejected.** Recording the mask and compositing it through a picture shader made redraws of 0000851 up to 3× slower, because Skia re-rasterises the mask tiles every time. See `docs/SKMESH-UPGRADE-ANALYSIS.md` §6.
   - `.Shading.cs` — shared shading infrastructure: the single `RenderShading` dispatch (serves both the `sh` operator and shading patterns; stroke patterns use the *stroking* alpha constant), the BBox-clip / Background / shader-draw / tile-mode helpers shared by the Axial/Radial/Function renderers, the mesh-picture cache, the bit-stream reader, the shared Type 6/7 stream-reading driver (`DrawPatchMeshUnclipped` — the record layout and edge-continuation rules are identical for Coons and Tensor), patch tessellation helpers, the parametric colour LUT of function-based meshes (`ParametricLut`), `MapPointAffine`, and the static per-subdivision index cache. Per-type rendering (samplers/tessellators) lives in sibling partials: `.Shading.Axial.cs`, `.Shading.Radial.cs`, `.Shading.Function.cs`, `.Shading.GouraudFree.cs` (Type 4), `.Shading.GouraudLattice.cs` (Type 5), `.Shading.Coons.cs` (Type 6), `.Shading.Tensor.cs` (Type 7). Review status and remaining known shading issues: `docs/SHADING-CODE-REVIEW.md`.
   - `.Annotations.cs` / `.Annotations.Text.cs` — annotation rendering; the latter generates the built-in `/Text` annotation icons.
 
@@ -124,7 +130,7 @@ Rendering is **cancellable** via the `GetPageAsSKPicture(document, pageNumber, c
 
 - **`SkiaRenderingFilterProvider`** — Filter provider wired up by `SkiaRenderingParsingOptions`, adding the DCT / JBIG2 / JPX decoders that ship as separate `PdfPig.Filters.*` packages.
 
-- **`SKPaintCache`** — Page-scoped cache for `SKPaint` objects keyed by a property hash. Disposed after each page.
+- **`SKPaintCache`** — Page-scoped cache for `SKPaint` objects, disposed after each page. It is keyed by the paint's inputs, compared by value (a tuple key). ⚠️ Never key it, or any cache, on a bare hash. On .NET Framework, PdfPig colour hashes collide deterministically: `RGBColor(0, 0, v)` hashes like `GrayColor(v)`, because netfx's `ValueTuple` hashing isn't randomised. A hash-only key therefore handed out the wrong paint on net472 only.
 
 - **`SkiaFontCache`** — Document-scoped cache for typefaces, glyph paths and Type 3 glyphs (`.Font.cs` / `.Glyph.cs` / `.Type3.cs`). Shared across all pages of a document. See Thread Safety below.
 

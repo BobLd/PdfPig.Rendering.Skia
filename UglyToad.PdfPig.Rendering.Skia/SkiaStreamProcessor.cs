@@ -61,7 +61,7 @@ internal partial class SkiaStreamProcessor : BaseStreamProcessor<SKPicture>
     // Each entry corresponds to one PushState/PopState pair: non-null means a soft mask
     // has been pre-rendered and must be DstIn-blended into the layer just before the
     // matching PopState restores it. Null entries (most pushes) carry no mask.
-    private readonly Stack<SKImage?> _pendingMasks = new();
+    private readonly Stack<SoftMaskImage?> _pendingMasks = new();
 
     // Soft mask captured by the current ProcessFormXObject override; consumed and rendered
     // inside the next PushState (ahead of SaveLayer) so the resulting SKImage is queued at
@@ -192,24 +192,11 @@ internal partial class SkiaStreamProcessor : BaseStreamProcessor<SKPicture>
     {
         // Apply the pending soft mask (if any) BEFORE restoring the layer so the mask is
         // composited into the still-open offscreen buffer. DstIn keeps only the parts of
-        // the layer where the mask has alpha; the LumaColor filter converts the source
-        // colour to luminosity-as-alpha for /Luminosity-subtype masks.
-        var maskImage = _pendingMasks.Count > 0 ? _pendingMasks.Pop() : null;
-        if (maskImage is not null)
+        // the layer where the mask has alpha.
+        if (_pendingMasks.Count > 0 && _pendingMasks.Pop() is { } mask)
         {
-            _canvas.Save();
-            // Cancel out the recorder's current CTM so DrawImage targets device pixels of
-            // the layer 1:1 against the mask SKImage (which was rendered into pixel space
-            // covering the same logical bounds as the layer).
-            _canvas.SetMatrix(SKMatrix.Identity);
-
-            using var maskPaint = new SKPaint();
-            maskPaint.BlendMode = SKBlendMode.DstIn;
-            maskPaint.ColorFilter = SKColorFilter.CreateLumaColor();
-
-            _canvas.DrawImage(maskImage, SKRect.Create(0, 0, _width, _height), maskPaint);
-            _canvas.Restore();
-            maskImage.Dispose();
+            CompositeSoftMask(in mask);
+            mask.Image?.Dispose();
         }
 
         base.PopState();
@@ -234,7 +221,7 @@ internal partial class SkiaStreamProcessor : BaseStreamProcessor<SKPicture>
             // new layer. Consume the field before recursing — RenderSoftMaskToImage drives
             // ProcessFormXObject → PushState again to render the mask's own transparency
             // group, and that re-entrant PushState must not see the same pending mask.
-            SKImage? maskImage = null;
+            SoftMaskImage? mask = null;
             SoftMask? pendingMask = _pendingSoftMask;
             _pendingSoftMask = null;
             if (pendingMask is not null)
@@ -246,7 +233,7 @@ internal partial class SkiaStreamProcessor : BaseStreamProcessor<SKPicture>
                 // paint instead of null.
                 SKPaint? savedPendingPaint = _pendingTransparencyLayerPaint;
 
-                maskImage = RenderSoftMaskToImage(pendingMask);
+                mask = RenderSoftMaskToImage(pendingMask);
 
                 _pendingTransparencyLayerPaint = savedPendingPaint;
             }
@@ -254,7 +241,7 @@ internal partial class SkiaStreamProcessor : BaseStreamProcessor<SKPicture>
             // Use SaveLayer for transparency group - creates offscreen buffer
             _canvas.SaveLayer(_pendingTransparencyLayerPaint);
             _transparencyLayerPaints.Push(_pendingTransparencyLayerPaint);
-            _pendingMasks.Push(maskImage);
+            _pendingMasks.Push(mask);
             _pendingTransparencyLayerPaint = null;
         }
         else
@@ -445,7 +432,7 @@ internal partial class SkiaStreamProcessor : BaseStreamProcessor<SKPicture>
         _transparencyLayerPaints.Clear();
         while (_pendingMasks.Count > 0)
         {
-            _pendingMasks.Pop()?.Dispose();
+            _pendingMasks.Pop()?.Image?.Dispose();
         }
         DisposeTextClipGlyphs();
         if (_meshPictureCache is not null)
