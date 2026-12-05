@@ -4,6 +4,7 @@
 - **Scope:** improvements only. Breaking changes from the 3.119 → 4.159 bump are deliberately out of scope.
 - **Baseline:** this repo is on SkiaSharp **3.119.4** (Skia m119). The target is SkiaSharp **4.159** (Skia m159). On NuGet, `4.159.0-rc.2.26576.7` already ships `SKMesh` and still targets `netstandard2.0` and `net462`.
 - **Status (2026-12-03):** §2 is **implemented**, together with the bump to SkiaSharp **4.159.0**, which went stable after this analysis was written. See [§5](#5-implementation-2026-12-03). The bump on its own also shifts 158 unrelated goldens. They were reviewed and regenerated on Windows (§5.4); the Linux/macOS overrides are still pending.
+- **SkSL (2026-12-05):** not adopted for the other shadings. It fixes one radial edge case that no test document has. See [§7](#7-sksl-runtime-effects-for-the-other-shadings-2026-12-05).
 
 ## TL;DR
 
@@ -391,6 +392,93 @@ Same BenchmarkDotNet harness as §5.5, comparing against the committed raster ma
 
 ---
 
+## 7. SkSL runtime effects for the other shadings (2026-12-05)
+
+**Verdict: not adopted.** SkSL fixes one real radial-shading bug, but no test document has it, and 4.159 adds nothing new for SkSL.
+
+### 7.1 What 4.159 changes for SkSL
+
+- **API.** A reflection diff of the public API of 3.119.4 against 4.159.0 shows the runtime-effect API unchanged. Runtime shaders, colour filters and blenders, with their builders, were all in 3.119 already.
+  - The only new SkSL-related type is `SKMesh`, which is GPU-only (§1).
+  - The other additions are `SKMaskFilter.CreateShader`, `SKImageFilter.CreateCrop` and `SKColorFilter.CreateOverdraw`. None of them helps shadings.
+- **`DrawVertices` still takes only an `SKBlendMode`, not an `SKBlender`.** SkSL therefore cannot change how mesh colours are interpolated on the CPU.
+- **Speed.** The radial shader in §7.3 runs about 13 % faster on 4.159: 154 ms against 176 ms per 2000×2000 CPU fill.
+- **Serialisation.** A picture holding a runtime shader serialises, deserialises and draws correctly on both versions.
+
+### 7.2 Per shading type
+
+| Shading | Today | What SkSL would add | Verdict |
+|---|---|---|---|
+| Axial (Type 2) | Skia's linear gradient, about one colour stop per device pixel | `Extend [true false]` or `[false true]` draws as if neither side extends (`GetSKShaderTileMode` picks `Decal`). A transparent hard stop at the non-extended end with `Clamp` fixes that **without SkSL**. | No SkSL needed |
+| Radial (Type 3) | Skia's two-point conical gradient | **Fixes a real bug** (§7.3), and mixed `Extend` too | Correct, but about 9× slower on the CPU. Only worth it for the affected cases. |
+| Function-based (Type 1) | Rasterised up front into a bitmap sized to the page at recording time (64² to 2048²) | Exact colour per pixel at any zoom, with no bitmap. It would need the PDF functions and the colour conversion ported to SkSL. ICC and output-intent conversion run in managed code (Unicolour), which SkSL can't replicate without lookup images. | Over the complexity budget |
+| Meshes (Types 4–7) | `DrawVertices`. Meshes with a `/Function` are already exact per pixel through `ParametricLut`. | No way in on the CPU: `SKMesh` is GPU-only and `DrawVertices` takes no blender | Not possible |
+
+### 7.3 The radial bug
+
+- **The rule.** A point's colour comes from the largest circle parameter `s` whose circle passes through it, with `r(s) ≥ 0`. If an `Extend` flag is false, values beyond that end don't count, so the smaller solution is used instead.
+- **What Skia does.** Its two-point conical gradient only ever takes the larger solution, then applies the tile mode.
+- **When they differ.** The circles are not nested (`|c1 − c0|² > (r1 − r0)²`) and `Extend[1]` is false. The far half of the end circle then has its larger solution above 1, and Skia leaves it unpainted. Mixed `Extend` is wrong for any geometry, because `Decal` also drops the extended side.
+- **Verified** (probe 8 below):
+
+  | Case | Point | Skia gradient | SkSL | Expected |
+  |---|---|---|---|---|
+  | Equal circles, no `Extend` | (170, 100) | unpainted | `#1e00e0` | `s = 0.875` → `#1e00e0` |
+  | Growing non-nested circles, no `Extend` | (190, 100) | unpainted | `#1f00df` | painted |
+  | Nested circles, no `Extend` | (190, 100) | `#860078` | `#860078` | same |
+  | Nested circles, `Extend [true false]` | centre | unpainted | `#ff0000` | start colour |
+  | Nested circles, both extended | whole image | — | 0 of 60,000 pixels differ by > 2 levels | same |
+
+- **Cost.** 154 ms per 2000×2000 fill for SkSL plus a 1,024-entry lookup image, against 17 ms for Skia's gradient with 1,024 stops (4.159, CPU). Not measured on GPU.
+- **The shader.** Its input coordinates are in shading space, so the pattern matrix goes in as the shader's local matrix. `lut` is a 1024×1 Nearest/Clamp image shader, like `ParametricLut`.
+
+  ```glsl
+  uniform float2 c0; uniform float r0; uniform float2 c1; uniform float r1;
+  uniform float ext0; uniform float ext1; uniform float lutWidth;
+  uniform shader lut;
+  bool ok(float s) { return r0 + s * (r1 - r0) >= 0 && (s >= 0 || ext0 > 0.5) && (s <= 1 || ext1 > 0.5); }
+  half4 main(float2 p) {
+      float2 cd = c1 - c0; float dr = r1 - r0; float2 pd = p - c0;
+      float a = dot(cd, cd) - dr * dr;
+      float b = dot(pd, cd) + r0 * dr;
+      float c = dot(pd, pd) - r0 * r0;
+      float s;
+      if (abs(a) < 1e-6) {
+          s = c / (2 * b);
+          if (!ok(s)) { return half4(0); }
+      } else {
+          float disc = b * b - a * c;
+          if (disc < 0) { return half4(0); }
+          float sq = sqrt(disc);
+          float hi = max((b + sq) / a, (b - sq) / a);
+          float lo = min((b + sq) / a, (b - sq) / a);
+          if (ok(hi)) { s = hi; } else if (ok(lo)) { s = lo; } else { return half4(0); }
+      }
+      return lut.eval(float2(clamp(s, 0, 1) * (lutWidth - 1) + 0.5, 0.5));
+  }
+  ```
+
+### 7.4 Test corpus
+
+All 173 PDFs in `Documents/` were scanned for shading dictionaries:
+
+| Shading | Count | `Extend` | Geometry |
+|---|---|---|---|
+| Axial | 403 | 400 `[true true]`, 3 `[false false]` | — |
+| Radial | 40 | 39 `[true true]`, 1 `[false false]` | all nested |
+| Function-based | 2 files | — | PDFBOX-1869-4 and its rotated copy: a sampled (Type 0) function in DeviceRGB |
+
+Skia's own gradients are therefore exact for every axial and radial shading in the suite, and an SkSL radial path would move no golden.
+
+### 7.5 If the edge cases are ever wanted
+
+The smallest version is:
+- the SkSL shader above, used only for radial shadings with non-nested circles and `Extend[1]` false, or with mixed `Extend`, keeping Skia's gradient everywhere else;
+- the transparent hard-stop fix for axial mixed `Extend`;
+- a synthetic-PDF test, like `SoftMaskBackdropTests`, since no test document exercises either case.
+
+---
+
 ## Probe results
 
 Probes were file-based C# apps on SDK 11.0.100, Windows x64, with the real NuGet packages.
@@ -403,6 +491,7 @@ Probes were file-based C# apps on SDK 11.0.100, Windows x64, with the real NuGet
 | 5 | `DrawMesh` on a raster surface (valid spec and mesh) | — | **not drawn** |
 | 6 | `DrawMesh` recorded into an `SKPicture`, then `Serialize`/`Deserialize` | — | ops **1 → 0** |
 | 7 | That recorded picture replayed on raster | — | **not drawn** |
+| 8 | §7.3 radial SkSL shader against `CreateTwoPointConicalGradient` (run on 4.159.0 stable) | same results as 4.159; 176 ms vs 17.0 ms per 2000×2000 fill | Skia's gradient leaves the non-nested end cap unpainted, SkSL paints it; 154 ms vs 16.6 ms |
 
 The core of probe 2, which is the whole §2 technique:
 
