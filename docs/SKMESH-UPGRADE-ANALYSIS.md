@@ -5,6 +5,7 @@
 - **Baseline:** this repo is on SkiaSharp **3.119.4** (Skia m119). The target is SkiaSharp **4.159** (Skia m159). On NuGet, `4.159.0-rc.2.26576.7` already ships `SKMesh` and still targets `netstandard2.0` and `net462`.
 - **Status (2026-12-03):** §2 is **implemented**, together with the bump to SkiaSharp **4.159.0**, which went stable after this analysis was written. See [§5](#5-implementation-2026-12-03). The bump on its own also shifts 158 unrelated goldens. They were reviewed and regenerated on Windows (§5.4); the Linux/macOS overrides are still pending.
 - **SkSL (2026-12-05):** not adopted for the other shadings. It fixes one radial edge case that no test document has. See [§7](#7-sksl-runtime-effects-for-the-other-shadings-2026-12-05).
+- **GPU-only SKMesh path (2026-12-05):** not done. The GPU path would gain almost nothing, and GPU-only code can't be tested here yet. [§8](#8-a-separate-gpu-path-for-skmesh-2026-12-05) also lists what testing it would need.
 
 ## TL;DR
 
@@ -476,6 +477,64 @@ The smallest version is:
 - the SkSL shader above, used only for radial shadings with non-nested circles and `Extend[1]` false, or with mixed `Extend`, keeping Skia's gradient everywhere else;
 - the transparent hard-stop fix for axial mixed `Extend`;
 - a synthetic-PDF test, like `SoftMaskBackdropTests`, since no test document exercises either case.
+
+---
+
+## 8. A separate GPU path for SKMesh (2026-12-05)
+
+**Verdict: not done.** CPU output would indeed stay unchanged. But the GPU path would have almost nothing to improve, and nothing in the test suite or CI can test GPU-only code today (§8.3).
+
+### 8.1 How a GPU-only path could be wired
+
+The page is recorded once, as an `SKPicture`, before the library knows whether it will be drawn on a CPU or a GPU canvas. There are two ways to make the choice anyway:
+
+| | Opt-in when rendering | Both versions in one picture |
+|---|---|---|
+| **How** | The caller tells `GetPageAsSKPicture` that the picture will be drawn on a GPU. Meshes are then recorded with `DrawMesh` instead of `DrawVertices`. | `DrawVertices` first, then `DrawMesh` over it with `Src` blending, inside a layer. |
+| **Drawn on CPU** | Blank wherever there are meshes: software fallback, thumbnails, printing | Today's output, because `DrawMesh` does nothing on the CPU |
+| **After `Serialize`** | Meshes lost | Today's output: `DrawMesh` is dropped, `DrawVertices` is kept |
+| **Drawn on GPU** | The mesh | The mesh overwrites the vertices. **Unverified:** this assumes both draw exactly the same pixels, which should hold for non-anti-aliased triangles with identical geometry. |
+| **Cost** | A new public option; a wrong promise gives blank shadings | Every mesh drawn twice on GPU, plus a layer; pictures hold both copies |
+
+The opt-in variant is the one already rejected in §1.
+
+### 8.2 What the GPU path would gain over §2
+
+- **Meshes with a `/Function`: nothing.** `ParametricLut` already gives the exact colour per pixel on GPU too: `DrawVertices` with texture coordinates is GPU-accelerated, and the collinear-coordinate bug fixed by `fc0892a019` only ever affected the CPU.
+- **Exact bilinear parameter in Coons/Tensor patches: invisible.** It is already within one lookup entry (§5.2).
+- **Meshes without a function in CMYK/DeviceN: the only visible gain.** Colours would be interpolated in the shading's colour space instead of after conversion to sRGB (§3).
+  - It needs the colour conversion in SkSL. ICC and output-intent conversion run in Unicolour (managed code), so this would need 4-D lookup images.
+  - The CPU would stay approximate, so CPU and GPU would render differently. A viewer's thumbnails (CPU) would no longer match its main view (GPU).
+- **Speed: none expected.** GPU-resident buffers need a GPU context at recording time, which doesn't exist then, and the triangle counts stay the same.
+
+### 8.3 What testing GPU-only code needs
+
+Nothing in this repo draws on a GPU today: the goldens, CI and the probes above all rasterise on the CPU. That already applies to today's output. GPU replay of the page pictures, for example in a GPU-backed viewer, is untested and relies on Skia's GPU backend matching its CPU one.
+
+Testing a GPU path would need all of the following:
+
+1. **A GPU context created inside the test process, without a window.** SkiaSharp wraps a GPU device; it doesn't create one.
+   - 4.159 offers Ganesh contexts (`GRContext.CreateGl`, `CreateVulkan`, `CreateDirect3D`, `CreateMetal`) and Graphite contexts (`SKGraphiteContext.CreateVulkan`, `CreateMetal`, `CreateDawn`). Each needs a device the test creates first.
+   - **Windows:** a Direct3D 12 device on the WARP adapter, Windows' built-in software rasteriser. It goes through `SkiaSharp.Direct3D.Vortice` (4.159.0 is on NuGet) and Vortice's D3D12/DXGI bindings.
+   - **Linux:** Mesa's software drivers. Either llvmpipe (OpenGL, through a headless EGL context created by P/Invoke, after which `GRGlInterface.Create()` picks it up) or lavapipe (Vulkan, through `SkiaSharp.Vulkan.SharpVk`, 4.159.0).
+   - **macOS:** Metal. Whether GitHub's Apple-silicon runners expose a Metal device to tests is unverified.
+2. **Software rasterisers in CI.**
+   - The hosted runners in `unit-tests-*.yml` (`windows-2022`, `windows-11-arm`, `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`) have no GPU. GitHub only offers GPUs on paid larger runners.
+   - WARP ships with Windows. Mesa has to be installed in the Linux jobs (`mesa-vulkan-drivers` for lavapipe, `libegl1` and `libgl1-mesa-dri` for llvmpipe).
+   - Real GPUs render differently by vendor and driver, so pixel goldens only make sense on software rasterisers, with their versions pinned.
+3. **Native libraries built with the backend.** On Linux the tests use `SkiaSharp.NativeAssets.Linux.NoDependencies`. Whether that build includes GL or Vulkan support is not checked.
+4. **A separate golden set per backend.**
+   - GPU rasterisation differs from the CPU's: anti-aliasing, triangle coverage and floating-point precision. GPU renders therefore can't reuse `ExpectedImages/`.
+   - Each backend (WARP, llvmpipe or lavapipe, Metal) needs its own goldens, or a much looser tolerance, which then proves less.
+5. **Tests that read pixels back.** Draw to a GPU `SKSurface`, flush and submit, then `Snapshot()` or `ReadPixels()` and assert on pixels. Checking that a mesh was *built* proves nothing: SkiaSharp's draft #4553 notes that construction-only tests passed even when nothing drew.
+6. **A way to tell which path drew.**
+   - In the "both in one picture" variant the two paths are meant to look the same. A test therefore needs either a case where they differ, such as a CMYK Gouraud mesh, or a test-only switch that makes the mesh path paint a marker colour.
+   - It must cover the same picture drawn on CPU, drawn on GPU, and drawn after `Serialize`/`Deserialize`.
+7. **Gating that can't skip forever without anyone noticing.**
+   - GPU tests should skip when no GPU context can be created, like the Release-only gate on `PdfPigSkiaTest`.
+   - At least one CI leg must set a flag that turns "no GPU context" into a failure. Otherwise a broken driver install makes every GPU test skip while CI stays green.
+
+That is a new test harness per OS, new CI setup, and a second set of goldens to maintain. It is the main cost of any GPU-only code here, before the GPU path itself is even written.
 
 ---
 
