@@ -13,7 +13,6 @@ Uses parts of [PDFBox](https://github.com/apache/pdfbox) code.
 ## How to Render pages as images
 ### Save pages as image to disk
 ```csharp
-using UglyToad.PdfPig.Graphics.Colors;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Rendering.Skia;
 using SkiaSharp;
@@ -29,7 +28,7 @@ using (var document = PdfDocument.Open(_path, SkiaRenderingParsingOptions.Instan
 	for (int p = 1; p <= document.NumberOfPages; p++)
 	{
 		using (var fs = new FileStream($"{fileName}_{p}.png", FileMode.Create))
-		using (var ms = document.GetPageAsPng(p, _scale, RGBColor.White))
+		using (var ms = document.GetPageAsPng(p, _scale))
 		{
 			ms.WriteTo(fs);
 		}
@@ -39,7 +38,6 @@ using (var document = PdfDocument.Open(_path, SkiaRenderingParsingOptions.Instan
 
 ### Get the `SKBitmap` from a page
 ```csharp
-using UglyToad.PdfPig.Graphics.Colors;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Rendering.Skia;
 using SkiaSharp;
@@ -52,7 +50,7 @@ using (var document = PdfDocument.Open(_path, SkiaRenderingParsingOptions.Instan
 
 	for (int p = 1; p <= document.NumberOfPages; p++)
 	{
-		using var skBitmap = document.GetPageAsSKBitmap(p, _scale, RGBColor.White);
+		using var skBitmap = document.GetPageAsSKBitmap(p, _scale, SKColors.White);
 		// Use the SKBitmap
 	}
 }
@@ -61,7 +59,6 @@ using (var document = PdfDocument.Open(_path, SkiaRenderingParsingOptions.Instan
 ### Get the `SKPicture` from a page
 Starting from version `0.1.14.1`, the `SKPicture.CullRect` cannot be used anymore to get the page size.
 ```csharp
-using UglyToad.PdfPig.Graphics.Colors;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.Rendering.Skia;
 using SkiaSharp;
