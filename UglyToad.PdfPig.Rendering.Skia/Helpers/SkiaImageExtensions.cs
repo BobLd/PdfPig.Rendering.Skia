@@ -113,11 +113,29 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
             return pdfImage.MaskImage is not null || pdfImage.ImageDictionary.ContainsKey(NameToken.Mask);
         }
 
+        /// <summary>
+        /// Gets the decoded bytes of the image. A filter that cannot decode its data may throw, this is
+        /// handled like a filter that is not supported so that the caller can fall back to the raw bytes.
+        /// </summary>
+        private static bool TryGetDecodedBytes(this IPdfImage pdfImage, out Memory<byte> bytes, ILog? log)
+        {
+            try
+            {
+                return pdfImage.TryGetBytesAsMemory(out bytes);
+            }
+            catch (Exception ex)
+            {
+                log?.Error($"Failed to decode image bytes: {ex.Message}");
+                bytes = default;
+                return false;
+            }
+        }
+
         private static bool TryGenerate(this IPdfImage pdfImage, out SKBitmap? skBitmap, ILog? log)
         {
             skBitmap = null;
 
-            if (!IsValidColorSpace(pdfImage) || !pdfImage.TryGetBytesAsMemory(out var imageMemory))
+            if (!IsValidColorSpace(pdfImage) || !pdfImage.TryGetDecodedBytes(out var imageMemory, log))
             {
                 return false;
             }
@@ -459,7 +477,7 @@ namespace UglyToad.PdfPig.Rendering.Skia.Helpers
             log?.Warn("Failed to generate bitmap from pdf image.");
 
             // Fallback to bytes
-            if (pdfImage.TryGetBytesAsMemory(out var bytesL) && bytesL.Length > 0)
+            if (pdfImage.TryGetDecodedBytes(out var bytesL, log) && bytesL.Length > 0)
             {
                 try
                 {
